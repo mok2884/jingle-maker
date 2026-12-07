@@ -692,7 +692,7 @@ async function openDirectCapture() {
   } catch (e) { console.warn('direct capture unavailable', e); return false; }
 }
 /* the input device itself skipped audio (driver/USB). Warn so the take can be checked. */
-const APP_VER = '1.5.2';
+const APP_VER = '1.5.3';
 /* lost input: Windows/Chrome hand audio over in 10 ms blocks, so a real loss is 10 ms or more.
    A shorter step is Chrome re-timing its clock (no audio missing): it is only written to the log. */
 const GAP_MIN_MS = 8;
@@ -1436,11 +1436,11 @@ function drawCands(g, h, toPx, lane) {
 /* ===== 言い直しを探す =====
    OK テイクの言い始め（クリックに近い、間のあとの言い始め）から 3 秒を OK の範囲にして、
    そこからさかのぼって、つながっている言い直しを拾う（3 秒合うものでも、頭だけ合う短いものでもよい） */
-const RT = { okSec: 3, gapSec: 0.3, chainSec: 15, max: 3, headSec: 0.6 };
+const RT = { okSec: 3, gapSec: 0.3, chainSec: 15, max: 3, headSec: 0.6, playSec: 2, rate: 1.3 };
 let seqTimer = 0;
-function playChain(lane, ranges) {   // 続けて鳴らす（間を 0.35 秒）。ほかの再生や停止で止まる
+function playChain(lane, ranges) {   // 続けて鳴らす：それぞれ頭から 2 秒を 1.3 倍速（声の高さはそのまま）、間 0.35 秒。ほかの再生や停止で止まる
   const id = ++seqTimer; let i = 0;
-  const next = () => { if (id !== seqTimer || i >= ranges.length) return; const r = ranges[i++]; stopPlayers(); Player.playRange(lane, r[0], r[1], () => setTimeout(() => { if (id === seqTimer && !Player.src) next(); }, 350)); };
+  const next = () => { if (id !== seqTimer || i >= ranges.length) return; const r = ranges[i++]; stopPlayers(); Player.playFastRange(lane, r[0], Math.min(r[1], r[0] + RT.playSec * FS), RT.rate, () => setTimeout(() => { if (id === seqTimer && !Player.src) next(); }, 350)); };
   next();
 }
 function talkOnsets(t) {   // 間（0.3 秒以上の声のない所）のあとの言い始め：[テイクの位置（少し手前の静かな所）, 声の始まり]
@@ -1797,6 +1797,19 @@ const Player = {
     const src = { fast: el, stop() { el.pause(); } };
     this.src = src; this.lane = lane; this.offset = startPos; this.base = 0;
     el.onended = () => { if (this.src === src) { this.src = null; lane.stopPos = null; this.lane = null; redrawAll(); } };
+    el.play().catch(() => {}); loop(); watchOut();
+  },
+  playFastRange(lane, a, b, rate, after) {   // テイクの a〜b を、声の高さを変えずに rate 倍で鳴らして止まる（言い直しを探すの続けて再生）
+    this.stop(true);
+    if (!lane._fx) { const el = new Audio(); el.preservesPitch = true; const n = ctx().createMediaElementSource(el); n.connect(outBus); lane._fx = { el, data: null, url: null }; }
+    const data = takeAudio(lane), fx = lane._fx, el = fx.el;
+    if (fx.data !== data) { if (fx.url) URL.revokeObjectURL(fx.url); fx.url = URL.createObjectURL(f32wav(data)); el.src = fx.url; fx.data = data; }
+    ctx().resume(); el.playbackRate = rate; el.preservesPitch = true; el.currentTime = a / FS;
+    let tm = 0; const src = { fast: el, stop() { clearTimeout(tm); el.pause(); } };
+    const end = () => { if (this.src !== src) return; clearTimeout(tm); el.pause(); this.src = null; lane.stopPos = null; this.lane = null; redrawAll(); if (after) after(); };
+    el.onplaying = () => { el.onplaying = null; tm = setTimeout(end, (b - a) / FS / rate * 1000); };   // 鳴り始めてから数える
+    el.onended = end;
+    this.src = src; this.lane = lane; this.offset = a; this.base = 0;
     el.play().catch(() => {}); loop(); watchOut();
   },
   pos() { if (!this.src) return null; if (this.src.fast) return Math.round(this.src.fast.currentTime * FS); return this.offset + Math.round((actx.currentTime - this.start) * FS); },
@@ -2322,7 +2335,8 @@ function attachLaneEvents(cv, lane) {
       const tr = cg && Math.abs(r[0] - Math.round(cg.r[0])) <= 1 && Math.abs(r[1] - Math.round(cg.r[1])) <= 1 ? tsumeRange(lane, cg.r) : null;
       const bi = boundariesIn(lane, r[0], r[1]);
       if (bi.n) items.splice(1, 0, ['結合（分割線を消す）', '', () => opJoin(lane, r[0], r[1])]);
-      if (tr) items.unshift([MI_T, '', () => { opDelete(lane, tr[0], tr[1]); cursorBefore(lane, tr[0]); toast('詰めました（' + fmtS(tr[1] - tr[0]) + '）'); },
+      if (tr) items.unshift([MI_T, '', () => { opDelete(lane, tr[0], tr[1]); cursorBefore(lane, tr[0]); if (candRt === lane) clearCands();   // 言い直しの表示は詰めたら解除（次の場所へ行きやすいように）
+        toast('詰めました（' + fmtS(tr[1] - tr[0]) + '）'); },
         on => { cutPrev = on ? { lane, a: tr[0], b: tr[1] } : null; lane.dirty = true; }]);   // いちばん上
       if (RTX.length) items.push('-', ...RTX);
       showMenu(e.clientX, e.clientY, items); return;
