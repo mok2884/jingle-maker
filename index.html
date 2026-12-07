@@ -692,7 +692,7 @@ async function openDirectCapture() {
   } catch (e) { console.warn('direct capture unavailable', e); return false; }
 }
 /* the input device itself skipped audio (driver/USB). Warn so the take can be checked. */
-const APP_VER = '1.5.1';
+const APP_VER = '1.5.2';
 /* lost input: Windows/Chrome hand audio over in 10 ms blocks, so a real loss is 10 ms or more.
    A shorter step is Chrome re-timing its clock (no audio missing): it is only written to the log. */
 const GAP_MIN_MS = 8;
@@ -1419,16 +1419,18 @@ function afterEdit(t) { resetIfLenChanged(t); autoLevel(t); t.cache = null; t.di
    are only searched between them; the selection itself is skipped. Runs only when asked (right-click). */
 let cands = null;   // [録音の位置 a, b, 候補の番号]（1つの候補が、テイクの切れ目で何個かに分かれることがある）
 let candQ = null;   // テイクで探したとき：{ lane, m: 選んだ範囲の左端（録音の位置） } →「ここから詰める」の終わり
+let candRt = null;   // 言い直しを探すで出した枠なら、そのテイク（緑。そのテイクの中にだけ出す）。差し替え候補なら null（紫）
 let retk = null;     //「言い直しを探す」の OK の範囲：{ lane, ms: 録音の位置の切れはし }（解除するまで残る）
 let cutPrev = null; //「ここから詰める」にポインタがある間だけ：{ lane, a, b }（テイクの位置）
 const CF = { hop: 480, win: 400, nfft: 512, nb: 40, cache: null };
-function clearCands() { cands = null; candQ = null; if (retk) { retk.lane.dirty = true; retk = null; } const b = document.getElementById('btnCandClr'); if (b) b.hidden = true; if (typeof redrawAll === 'function') redrawAll(); }
-function drawCands(g, h, toPx) {
-  if (!cands) return;
+function clearCands() { cands = null; candQ = null; candRt = null; if (retk) { retk.lane.dirty = true; retk = null; } const b = document.getElementById('btnCandClr'); if (b) b.hidden = true; if (typeof redrawAll === 'function') redrawAll(); }
+function drawCands(g, h, toPx, lane) {
+  if (!cands || (candRt && lane !== candRt)) return;   // 言い直しの枠は、そのテイクの中だけ
+  const fill = candRt ? 'rgba(96,160,80,.30)' : 'rgba(167,121,255,.30)', line = candRt ? '#9CCB8A' : '#B48CFF';   // 言い直しは緑、差し替えは紫
   cands.forEach(([a, b]) => toPx(a, b).forEach(([x0, x1]) => {
     if (x1 < 0 || x0 > g.canvas.width * 4) return;
-    g.fillStyle = 'rgba(167,121,255,.30)'; g.fillRect(x0, 0, Math.max(2, x1 - x0), h);
-    g.fillStyle = '#B48CFF'; g.fillRect(x0, 0, Math.max(2, x1 - x0), 3);
+    g.fillStyle = fill; g.fillRect(x0, 0, Math.max(2, x1 - x0), h);
+    g.fillStyle = line; g.fillRect(x0, 0, Math.max(2, x1 - x0), 3);
   }));
 }
 /* ===== 言い直しを探す =====
@@ -1517,7 +1519,7 @@ function findRetake(t, at) {
     clearCands(); cands = [];
     chain.forEach((x, gi) => sliceSegs(t.segs, x.a, x.b).forEach(q => cands.push([q[0], q[1], gi])));
     candQ = { lane: t, m: mapLocal(t, okA) };
-    retk = { lane: t, ms: sliceSegs(t.segs, okA, okB) };
+    retk = { lane: t, ms: sliceSegs(t.segs, okA, okB) }; candRt = t;
     t.sel = [okA, okB];
     const v0 = Math.min(...chain.map(x => x.a)), pad = Math.round(0.6 * FS); t.view.v0 = Math.max(-pad, v0 - pad); t.view.v1 = Math.min(L + pad, okB + pad);
     $('btnCandClr').hidden = false; t.dirty = true; topDirty = true; redrawAll();
@@ -1541,7 +1543,7 @@ function snapQuiet(p, lim, qm) {   // p の前後 0.1 秒（lim の中、選ん�
   return best;
 }
 function candGroups(t) {   // 候補ごとの範囲：上の波形なら録音の位置、テイクならテイクの位置
-  const g = new Map(); if (!cands) return g;
+  const g = new Map(); if (!cands || (candRt && t !== candRt)) return g;   // 言い直しの枠は、そのテイクの中だけ（ほかでは右クリックでも選ばない）
   const put = (gi, x0, x1) => { const o = g.get(gi); if (o) { o[0] = Math.min(o[0], x0); o[1] = Math.max(o[1], x1); } else g.set(gi, [x0, x1]); };
   cands.forEach(([a, b, gi]) => {
     if (t === topL) { put(gi, a, b); return; }
@@ -1664,7 +1666,7 @@ function findCands(r, lane) {
     }
     if (!picks.length) { clearCands(); return toast('似ている場所は見つかりませんでした'); }
     // back to positions in the recording (one candidate may cover several pieces of a take)
-    cands = [];
+    cands = []; candRt = null; if (retk) { retk.lane.dirty = true; retk = null; }   // 差し替え候補は紫。言い直しの表示は消す
     const qm = inTake ? sliceSegs(lane.segs, r[0], r[1]) : [[Math.round(r[0]), Math.round(r[1])]];
     const segOf = (p, isEnd) => { if (inTake) for (const sg of lane.segs) if (isEnd ? (p > sg[0] && p <= sg[1]) : (p >= sg[0] && p < sg[1])) return sg; return [0, M.len]; };
     picks.forEach(([a, b], gi) => {
@@ -1835,7 +1837,7 @@ function drawTop() {
   $('topCard').classList.toggle('empty', !M.len && !rec.on);
   const cv = $('topCanvas'); const { g, w, h } = setupCanvas(cv); g.clearRect(0, 0, w, h);
   const [tv0, tv1] = topView(), x = i => (i - tv0) / (tv1 - tv0) * w, mid = h / 2;
-  drawCands(g, h, (a, b) => [[x(a), x(b)]]);
+  drawCands(g, h, (a, b) => [[x(a), x(b)]], topL);
   if (topL.sel) { const a = Math.min(topL.sel[0], topL.sel[1]), b = Math.max(topL.sel[0], topL.sel[1]); g.fillStyle = 'rgba(255,255,255,.12)'; g.fillRect(x(a), 0, x(b) - x(a), h); }   // 選択は枠の上（選んだ枠が明るく見える）
   g.fillStyle = '#7E848D';
   const spp = (tv1 - tv0) / w;
@@ -1867,7 +1869,7 @@ function drawTake(t) {
   const segFirst = t.segs[0], segLast = t.segs[t.segs.length - 1];
   const minLocal = -segFirst[0], maxLocal = L + (M.len - segLast[1]);
   // 差し替え候補 (kept as master positions, so they follow cuts/pastes and only the remaining part stays coloured)
-  drawCands(g, h, (a, b) => { const out = []; let acc = 0; for (const sg of t.segs) { const lo = Math.max(a, sg[0]), hi = Math.min(b, sg[1]); if (hi > lo) out.push([X(acc + lo - sg[0]), X(acc + hi - sg[0])]); acc += sg[1] - sg[0]; } return out; });
+  drawCands(g, h, (a, b) => { const out = []; let acc = 0; for (const sg of t.segs) { const lo = Math.max(a, sg[0]), hi = Math.min(b, sg[1]); if (hi > lo) out.push([X(acc + lo - sg[0]), X(acc + hi - sg[0])]); acc += sg[1] - sg[0]; } return out; }, t);
   // selection (over the frames, so a selected frame looks lighter)
   if (t.sel) { const a = Math.min(t.sel[0], t.sel[1]), b = Math.max(t.sel[0], t.sel[1]); g.fillStyle = 'rgba(255,255,255,.13)'; g.fillRect(X(a), 0, X(b) - X(a), h); }
   if (retk && retk.lane === t) {   // 言い直しを探す：OK の範囲（白い細い枠と「OK」）
@@ -2156,7 +2158,7 @@ function closeMenu() { if (cutPrev) { cutPrev.lane.dirty = true; cutPrev = null;
 const MI_S = '<span class="mi-l"><span class="mi-b">S</span><span class="mi-y">START をマーク</span></span>';
 const MI_C = '<span class="mi-c">差し替え候補</span>';
 const MI_T = '<span class="mi-g">ここから詰める</span>';
-const MI_R = '<span class="mi-c">言い直しを探す</span>';
+const MI_R = '<span class="mi-g">言い直しを探す</span>';
 let lastRC = null;   // 右ダブルクリックの見分け
 // 1回目の右クリックで出たメニューはポインタの真下に開くので、2回目の右クリックはメニューの上に来る
 document.addEventListener('contextmenu', e => {
@@ -2301,7 +2303,7 @@ function attachLaneEvents(cv, lane) {
     const now = performance.now();   // 右ダブルクリック：すぐに「言い直しを探す」
     if (lastRC && lastRC.lane === lane && now - lastRC.t < 450 && Math.abs(lastRC.x - e.clientX) < 10) { lastRC = null; closeMenu(); findRetake(lane, at); return; }
     lastRC = { lane, t: now, x: e.clientX, at };
-    const RTI = [MI_R, '', () => findRetake(lane, at)], RTX = retk && retk.lane === lane ? [['言い直しを解除', '', () => clearCands()]] : [];
+    const RTI = [MI_R, '', () => findRetake(lane, at)], RTX = retk && retk.lane === lane ? [['<span class="mi-g">言い直しを解除</span>', '', () => clearCands()]] : [];
     const sx = G.toS(e.clientX); let r = selRange(lane);
     const cg = candAt(lane, sx);
     const sameAsFrame = (r, f) => r && f && Math.abs(r[0] - Math.round(f[0])) <= 1 && Math.abs(r[1] - Math.round(f[1])) <= 1;
