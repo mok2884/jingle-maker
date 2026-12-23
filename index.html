@@ -527,32 +527,52 @@ function ctx() {
     actx = new (window.AudioContext || window.webkitAudioContext)({ sampleRate: FS, latencyHint: 'interactive' });
     outBus = actx.createGain(); analyser = actx.createAnalyser(); analyser.fftSize = 2048;
     outBus.connect(analyser); analyser.connect(actx.destination);
-    if (S.outId && actx.setSinkId) actx.setSinkId(S.outId).catch(() => {});
+    applySink();
   }
   return actx;
 }
-function defaultName(list) {   // Chrome は Windows の既定の機器を「既定 - 〇〇」（deviceId 'default'）として返す
-  const d = list.find(x => x.deviceId === 'default'); if (!d || !d.label) return '';
-  return d.label.replace(/^(既定|Default)\s*[-–—]\s*/i, '');
-}
+/* 入出力はアプリの一覧で選んだ機器だけを、いつも名指しで開く（2026-12-23）
+   機器を指定しないで開くと、Chrome がこのサイト用に覚えたマイク（アドレスバーのマイクのマーク）が開き、
+   画面の選択と食い違った。なので「既定」やChromeが足す「既定 - 〇〇」「通信 - 〇〇」は一覧に出さない */
+let inIds = new Set(), outIds = new Set(), devKnown = false;   // devKnown：機器の名前が取れている（マイクの許可がある）
+const realDev = x => x.deviceId && x.deviceId !== 'default' && x.deviceId !== 'communications';
 async function listDevices() {
   try {
     const d = await navigator.mediaDevices.enumerateDevices();
-    const ins = d.filter(x => x.kind === 'audioinput'), outs = d.filter(x => x.kind === 'audiooutput');
+    const ins = d.filter(x => x.kind === 'audioinput' && realDev(x)), outs = d.filter(x => x.kind === 'audiooutput' && realDev(x));
+    devKnown = ins.some(x => x.label) || outs.some(x => x.label);
+    inIds = new Set(ins.map(x => x.deviceId)); outIds = new Set(outs.map(x => x.deviceId));
     const esc = s => s.replace(/[<&>"]/g, '');
-    const dn = defaultName(ins), dno = defaultName(outs);   //「既定」が今どの機器を指しているか（許可の前は名前が取れない）
-    $('selIn').innerHTML = `<option value="">${dn ? '既定（' + esc(dn) + '）' : '既定'}</option>` + ins.map((x, i) => `<option value="${x.deviceId}">${esc(x.label || '入力' + (i + 1))}</option>`).join('');
-    $('selOut').innerHTML = `<option value="">${dno ? '既定（' + esc(dno) + '）' : '既定'}</option>` + outs.map((x, i) => `<option value="${x.deviceId}">${esc(x.label || '出力' + (i + 1))}</option>`).join('');
-    $('selIn').value = ins.some(x => x.deviceId === S.inId) ? S.inId : '';
-    $('selOut').value = outs.some(x => x.deviceId === S.outId) ? S.outId : '';
+    const ph = what => devKnown ? `${what}を選んでください` : `${what}（モニターを押すと一覧が出ます）`;
+    $('selIn').innerHTML = `<option value="">${ph('入力')}</option>` + ins.map((x, i) => `<option value="${x.deviceId}">${esc(x.label || '入力' + (i + 1))}</option>`).join('');
+    $('selOut').innerHTML = `<option value="">${ph('出力')}</option>` + outs.map((x, i) => `<option value="${x.deviceId}">${esc(x.label || '出力' + (i + 1))}</option>`).join('');
+    $('selIn').value = inIds.has(S.inId) ? S.inId : '';   // 前に選んだ機器がつながっていなければ未選択（勝手にほかの機器にしない）
+    $('selOut').value = outIds.has(S.outId) ? S.outId : '';
     if (typeof updRecUI === 'function') updRecUI();
   } catch (e) {}
 }
+async function devPermission() {   // 機器の名前と ID は、マイクの許可があるときだけ取れる
+  if (devKnown) return true;
+  try { const st = await navigator.mediaDevices.getUserMedia({ audio: true }); st.getTracks().forEach(t => t.stop()); } catch (e) { toast(micErrText(e), 9000); return false; }
+  await listDevices(); return true;
+}
+function outReady() {   // 再生の前：出力が選ばれていて、つながっているか
+  if (S.outId && outIds.has(S.outId)) return true;
+  if (devKnown && !outIds.size) return true;   // 念のため：Chrome が出力の一覧を返さないときは止めない（いつもの出力で鳴らす）
+  (async () => { await devPermission(); toast('出力を選んでください（上の「出力」の一覧から）', 5000); $('selOut').focus(); })();
+  return false;
+}
+async function applySink() {   // 選んだ出力に切り替えて、本当にそうなったか確かめる
+  if (!actx || !actx.setSinkId || !S.outId) return;
+  try { await actx.setSinkId(S.outId); } catch (e) { toast('出力「' + devName('selOut', S.outId) + '」に切り替えられませんでした', 6000); return; }
+  if (actx.sinkId !== S.outId) toast('選んだ出力「' + devName('selOut', S.outId) + '」になっていません。出力を選び直してください', 6000);
+}
+function devName(sel, id) { const o = [...$(sel).options].find(o => o.value === id); return o ? o.text : '選んだ機器'; }
 $('selIn').onchange = async () => { S.inId = $('selIn').value; saveSettings(); if (!rec.on && mon.on) { if (mic.opening) await mic.opening; closeMic(); if (!await openMic()) mon.on = false; } updRecUI(); };   // while monitoring, the meter follows the new input at once
 $('selOut').onchange = async () => {
   S.outId = $('selOut').value; saveSettings();
-  if (ctx().setSinkId) { try { await actx.setSinkId(S.outId || ''); } catch (e) { toast('出力デバイスを切り替えられませんでした'); } }
-  else toast('このブラウザは出力デバイスの切り替えに対応していません');
+  if (!S.outId) return;
+  if (ctx().setSinkId) await applySink(); else toast('このブラウザは出力デバイスの切り替えに対応していません');
 };
 listDevices();
 
@@ -597,8 +617,8 @@ function openMic() {
   return mic.opening;
 }
 function micErrText(e) {   // 開けなかった本当の理由（前は何でも「許可が必要です」と出していた）
-  const n = e && e.name || '', o = $('selIn').selectedOptions[0];
-  const dev = S.inId ? '入力「' + (o ? o.textContent : '選んだ機器') + '」' : (o && o.textContent !== '既定' ? o.textContent.replace(/^既定（(.*)）$/, '既定の入力「$1」') : '既定の入力');
+  const n = e && e.name || '';
+  const dev = S.inId ? '入力「' + devName('selIn', S.inId) + '」' : '入力';
   if (n === 'NotAllowedError' || n === 'SecurityError') return 'マイク（入力）を使う許可が必要です。アドレスバーの左のアイコン →「サイトの設定」→「マイク」を確認してください';
   if (n === 'NotReadableError' || n === 'AbortError') return dev + 'を開けませんでした。ほかのアプリが使っているか、Windows で無効になっています。入力の一覧から機器を選んでください';
   if (n === 'NotFoundError') return '入力の機器が見つかりません。インターフェースがつながっているか確かめてください';
@@ -606,12 +626,20 @@ function micErrText(e) {   // 開けなかった本当の理由（前は何で�
   return dev + 'を開けませんでした（' + (n || e) + '）。入力の一覧から機器を選んでください';
 }
 async function openMicNow() {
+  if (!S.inId || !inIds.has(S.inId)) {   // 選ばれていない・つながっていない：開かない（勝手にほかの機器で録らない）
+    if (!await devPermission()) return false;
+    if ((!S.inId || !inIds.has(S.inId)) && inIds.size) { toast('入力を選んでください（上の「入力」の一覧から）', 5000); $('selIn').focus(); return false; }
+  }
+  const pick = S.inId && inIds.has(S.inId) ? { exact: S.inId } : undefined;   // 念のため：一覧が空なら、開いた機器の名前を出して使う
   const c = ctx(); c.resume().catch(() => {});   // don't wait: the input works without the playback side running
   try {
-    const a = { echoCancellation: false, noiseSuppression: false, autoGainControl: false, channelCount: { ideal: 2 } };
-    if (S.inId) a.deviceId = { exact: S.inId };
+    const a = { echoCancellation: false, noiseSuppression: false, autoGainControl: false, channelCount: { ideal: 2 } }; if (pick) a.deviceId = pick;
     mic.stream = await navigator.mediaDevices.getUserMedia({ audio: a });
   } catch (e) { toast(micErrText(e), 9000); listDevices(); return false; }
+  try {   // 実際に開いた機器を確かめる
+    const tr = mic.stream.getAudioTracks()[0], st = tr.getSettings(); mic.label = tr.label || '';
+    if (pick && st.deviceId && st.deviceId !== S.inId) toast('選んだ「' + devName('selIn', S.inId) + '」ではなく「' + (tr.label || '別の機器') + '」が開きました。入力を選び直してください', 9000);
+  } catch (e) { mic.label = ''; }
   if (!workletLoaded) {
     try { await c.audioWorklet.addModule('data:application/javascript;base64,' + btoa(WORKLET)); workletLoaded = true; }
     catch (e) { try { await c.audioWorklet.addModule(URL.createObjectURL(new Blob([WORKLET], { type: 'application/javascript' }))); workletLoaded = true; } catch (e2) {} }
@@ -692,7 +720,7 @@ async function openDirectCapture() {
   } catch (e) { console.warn('direct capture unavailable', e); return false; }
 }
 /* the input device itself skipped audio (driver/USB). Warn so the take can be checked. */
-const APP_VER = '1.5.4';
+const APP_VER = '1.5.5';
 /* lost input: Windows/Chrome hand audio over in 10 ms blocks, so a real loss is 10 ms or more.
    A shorter step is Chrome re-timing its clock (no audio missing): it is only written to the log. */
 const GAP_MIN_MS = 8;
@@ -735,7 +763,7 @@ function closeMic() {
   if (mic.worker) { try { mic.worker.postMessage({ stop: 1 }); const w = mic.worker; setTimeout(() => w.terminate(), 300); } catch (e) {} mic.worker = null; mic.direct = false; }
   try { mic.src && mic.src.disconnect(); mic.node && mic.node.disconnect(); } catch (e) {}
   if (mic.stream) mic.stream.getTracks().forEach(t => t.stop());
-  mic.stream = mic.src = mic.node = null;
+  mic.stream = mic.src = mic.node = null; mic.label = '';
 }
 function onInput(x) {
   let s = 0, p = 0; for (let i = 0; i < x.length; i++) { const a = Math.abs(x[i]); s += a; if (a > p) p = a; }
@@ -755,7 +783,7 @@ document.addEventListener('visibilitychange', () => { if (!isExe && rec.on && do
 window.addEventListener('beforeunload', e => { if (isExe) return; if (M.len) { clearTimeout(autosaveT); saveSessionJson(); } if (rec.on || M.len) { e.preventDefault(); e.returnValue = ''; } });
 /* monitor (REC STANDBY): the input is opened on purpose, and 録音 only works from here */
 const mon = { on: false };
-function monDevLabel() { const sel = $('selIn'); const name = sel.selectedIndex > 0 ? sel.options[sel.selectedIndex].text : '既定の入力'; return name + '　ch' + (+S.inCh + 1); }
+function monDevLabel() { const sel = $('selIn'); const name = mic.stream && mic.label ? mic.label : sel.selectedIndex > 0 ? sel.options[sel.selectedIndex].text : '入力が選ばれていません'; return name + '　ch' + (+S.inCh + 1); }   // 開いているときは、実際に開いた機器の名前
 function updRecUI() {
   const b = $('btnRec'), m = $('btnMon');
   b.classList.toggle('idle', !mon.on && !rec.on); b.classList.toggle('standby', mon.on && !rec.on);
@@ -1753,13 +1781,14 @@ function watchOut() {
     if (!(Player.src || playersActive())) return;
     if (c.currentTime - t0 > 0.05) return;
     Player.stop(); stopPlayers();
-    const o = $('selOut').selectedOptions[0], nm = o ? o.textContent : '既定';
+    const o = $('selOut').selectedOptions[0], nm = S.outId && o ? o.textContent : '出力';
     toast('出力「' + nm + '」が動いていません。ほかのアプリが排他で使っていないか確かめるか、出力を選び直してください', 9000);
   }, 600);
 }
 const Player = {
   src: null, lane: null, start: 0, offset: 0, base: 0,
   play(lane, fromCursor) {
+    if (!outReady()) return;
     this.stop(true);
     const c = ctx(); c.resume();
     let startPos;
@@ -1781,6 +1810,7 @@ const Player = {
     loop(); watchOut();
   },
   playRange(lane, a, b, after) {
+    if (!outReady()) return;
     this.stop(true);
     const c = ctx(); c.resume();
     const top = lane === topL, data = top ? M.buf : takeAudio(lane), n = top ? M.len : data.length;
@@ -1805,6 +1835,7 @@ const Player = {
     el.play().catch(() => {}); loop(); watchOut();
   },
   playFastRange(lane, a, b, rate, after) {   // テイクの a〜b を、声の高さを変えずに rate 倍で鳴らして止まる（言い直しを探すの続けて再生）
+    if (!outReady()) return;
     this.stop(true);
     if (!lane._fx) { const el = new Audio(); el.preservesPitch = true; const n = ctx().createMediaElementSource(el); n.connect(outBus); lane._fx = { el, data: null, url: null }; }
     const data = takeAudio(lane), fx = lane._fx, el = fx.el;
@@ -2692,6 +2723,8 @@ function ensureAudio(t) {
   return a;
 }
 function togglePlayer(t) {
+  if (t.dom.audio && !t.dom.audio.paused) { t.dom.audio.pause(); t.dom.pbtn.textContent = '▶'; return; }
+  if (!outReady()) return;
   const a = ensureAudio(t);
   if (!a) { toast('もう一度Doneすると再生できます'); return; }
   if (a.paused) { Player.stop(); stopPlayers(); ctx().resume(); if (a.ended) a.currentTime = 0; a.playbackRate = t.speed || 1; a.play(); t.dom.pbtn.textContent = '■'; watchOut(); }
