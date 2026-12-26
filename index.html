@@ -251,8 +251,6 @@ input,select{background:var(--panel2);color:var(--text);border:1px solid var(--l
       <span class="hint" id="workDirName">未設定</span>
       <label>完成したジングル</label>
       <span class="hint" id="expDirName">各セッションの「ジングル」フォルダに入ります</span>
-      <label id="usbRow">USB の書き出し先<span><button class="small" id="btnUsbDir">選ぶ</button> <button class="small" id="btnUsbClr">外す</button></span></label>
-      <span class="hint" id="usbDirName">未設定（Done のときに聞きます）</span>
     </div>
     <div class="sgroup"><div class="t">オケ</div>
       <label>オケのフォルダ<span><button class="small" id="btnBgmDir">フォルダ</button> <button class="small" id="btnBgmFiles">ファイル</button></span></label>
@@ -483,38 +481,6 @@ async function writeFile(dir, name, data) {
   const fh = await dir.getFileHandle(name, { create: true });
   const w = await fh.createWritable(); await w.write(data); await w.close();
 }
-/* USB の書き出し先：Done のとき、ジングル\ と同じ完パケを USB にも入れる（同じ名前は聞かずに上書き） */
-let usbDir = null, usbSkip = false;   // usbSkip：「今は選ばない」を押した（ページを開き直すまで聞かない）
-function updUsbName() {
-  if (!$('usbDirName')) return;
-  if (isExe || !hasFS) { $('usbRow').hidden = $('usbDirName').hidden = true; return; }
-  $('usbDirName').textContent = usbDir ? usbDir.name : '未設定（Done のときに聞きます）'; $('btnUsbClr').hidden = !usbDir;
-}
-async function pickUsb() {
-  try { const h = await window.showDirectoryPicker({ id: 'usbDir', mode: 'readwrite' }); usbDir = h; usbSkip = false; try { await IDB.set('usbDir', h); } catch (e) {} updUsbName(); return h; }
-  catch (e) { if (e && e.name !== 'AbortError') toast(DIR_REFUSED + '（' + (e.name || e) + '）', 9000); return null; }
-}
-function usbAsk(msg) {
-  return dialog((el, done) => {
-    const m = document.createElement('div'); m.className = 'dmsg'; m.textContent = msg; el.appendChild(m);
-    el.appendChild(btnRow([mkBtn('USB のフォルダを選ぶ', 'primary', () => done('pick')), mkBtn('今は選ばない', '', () => done('skip'))]));
-  });
-}
-async function usbAlive(h) {   // 挿さっていて、書き込みの許可があるか
-  try { if (!await verifyPerm(h, 'readwrite')) return false; for await (const k of h.keys()) break; return true; } catch (e) { return false; }
-}
-async function usbReady() {   // Done の最初（クリックの直後）に呼ぶ：許可を聞けるのはクリックの直後だけなので
-  if (isExe || !hasFS || usbSkip) return null;
-  for (let i = 0; i < 3; i++) {
-    if (usbDir && await usbAlive(usbDir)) return usbDir;
-    const a = await usbAsk(usbDir ? `USB の書き出し先（${usbDir.name}）に書き込めません。挿さっているか確かめてください` : 'USB の書き出し先が選ばれていません');
-    if (a !== 'pick' || !await pickUsb()) { usbSkip = true; return null; }
-  }
-  return null;
-}
-$('btnUsbDir').onclick = () => pickUsb();
-$('btnUsbClr').onclick = async () => { usbDir = null; try { await IDB.set('usbDir', null); } catch (e) {} updUsbName(); };
-(async () => { if (!isExe && hasFS) { try { usbDir = (await IDB.get('usbDir')) || null; } catch (e) {} } updUsbName(); })();
 function download(name, blob) {
   const url = URL.createObjectURL(blob); const a = document.createElement('a'); a.href = url; a.download = name;
   document.body.appendChild(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(url), 15000);
@@ -720,7 +686,7 @@ async function openDirectCapture() {
   } catch (e) { console.warn('direct capture unavailable', e); return false; }
 }
 /* the input device itself skipped audio (driver/USB). Warn so the take can be checked. */
-const APP_VER = '1.5.6';
+const APP_VER = '1.5.7';
 /* lost input: Windows/Chrome hand audio over in 10 ms blocks, so a real loss is 10 ms or more.
    A shorter step is Chrome re-timing its clock (no audio missing): it is only written to the log. */
 const GAP_MIN_MS = 8;
@@ -2604,7 +2570,7 @@ async function make(t) {
   if (other && !await confirmBox(`「${fname}」は${other.name}の完パケと同じ名前です。上書きしますか？`, '上書きする', 'やめる')) return;
   const ed = (isExe || hasFS) ? await exportDirExe() : null;   // 作業フォルダ\\セッション\\<session>\\ジングル (download only without a folder)
   if (isExe && !ed) { toast('完パケの保存先を用意できませんでした'); return; }
-  const ud = await usbReady();   // 同じ名前は ジングル\ も USB も聞かずに上書き（同じ日のファイルはいつも1つ）
+  // 同じ名前は聞かずに上書き（同じ日のファイルはいつも1つ）。USB の書き出し先は v1.5.7 でなくした（混乱するため）
   const prevFile = t.made ? t.made.file : null;
   const plan = planMake(t); if (!plan) { toast('オケのフォルダを設定してください（上の「設定」→ オケ）'); const pb = document.querySelector('[data-pop="popSettings"]'); if ($('popSettings').hidden) pb.click(); return; }
   const btn = t.dom.root.querySelector('.mk'); btn.disabled = true; btn.textContent = '作成中…';
@@ -2623,9 +2589,6 @@ async function make(t) {
     let saved = '';
     if (ed) { await writeFile(ed, fname, blob); saved = sess.name + '\\ジングル'; }
     else download(fname, blob);
-    let usbMsg = '';
-    if (ud) { try { await writeFile(ud, fname, blob); saved += (saved ? ' と ' : '') + 'USB（' + ud.name + '）'; } catch (e) { usbMsg = `USB（${ud.name}）に書き込めませんでした`; } }
-    else if (!isExe && hasFS) usbMsg = 'USB には入れていません';
     if (t.made && t.made.url) URL.revokeObjectURL(t.made.url);
     t.made = { file: fname, variant: plan.v.name, lkfs: lk + gainToDb(g), peak: gainToDb(peak * g), dur, url: URL.createObjectURL(blob) };
     if (t.dom.audio) { t.dom.audio.pause(); t.dom.audio = null; }
@@ -2633,7 +2596,7 @@ async function make(t) {
     updTakeDom(t); t.dom.warn.textContent = warn || (plan.warn || '');
     if (prevFile && prevFile !== fname) t.dom.warn.textContent = (t.dom.warn.textContent ? t.dom.warn.textContent + '／' : '') + `前の「${prevFile}」も残っています`;
     scheduleAutosave();
-    toast('できました：' + fname + (saved ? '（' + saved + ' に保存）' : '（ダウンロード）') + (usbMsg ? '。' + usbMsg : ''), usbMsg ? 6000 : 3500);
+    toast('できました：' + fname + (saved ? '（' + saved + ' に保存）' : '（ダウンロード）') , 3500);
   } catch (err) { console.error(err); toast('メイクに失敗しました：' + (err && err.message || err), 4000); }
   btn.disabled = false; btn.textContent = 'Done';
 }
